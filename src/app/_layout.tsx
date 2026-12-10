@@ -7,7 +7,9 @@ import { loadBaseUrlOverride } from '@/api/config';
 import { AnimatedSplashOverlay } from '@/components/animated-icon';
 import { QuickLoginModal } from '@/components/quick-login-modal';
 import { AuthProvider, useAuth } from '@/contexts/auth';
+import { LanguageProvider } from '@/contexts/i18n';
 import { AppThemeProvider, useThemePreference } from '@/contexts/theme';
+import { usePushNotifications } from '@/hooks/use-push-notifications';
 
 // Keep the native splash up until we know whether the user is signed in,
 // so we never flash the login screen at an already-authenticated user.
@@ -15,6 +17,9 @@ SplashScreen.preventAutoHideAsync();
 
 function RootNavigator() {
   const { session, isLoading } = useAuth();
+  // Once signed in, request permission, get the Expo push token and register it
+  // with the backend; also mounts the foreground/tap notification listeners.
+  usePushNotifications();
   // react-native-vector-icons ships the font files; load them so glyphs render
   // in Expo Go without native linking.
   const [fontsLoaded] = useFonts({
@@ -45,9 +50,12 @@ function RootNavigator() {
         <Stack.Screen name="transfer/[id]" />
         <Stack.Screen name="stock-report" />
         <Stack.Screen name="stock-on-hand" />
+        <Stack.Screen name="sale-summary-report" />
+        <Stack.Screen name="transfer-in-report" />
         <Stack.Screen name="stock-count/index" />
         <Stack.Screen name="stock-count/new" />
-        <Stack.Screen name="stock-count/[id]" />
+        <Stack.Screen name="stock-count/[id]/index" />
+        <Stack.Screen name="stock-count/[id]/[categoryId]" />
         <Stack.Screen name="stock-count/loss" />
         <Stack.Screen name="stock-adjustment/index" />
         <Stack.Screen name="stock-adjustment/[id]" />
@@ -75,10 +83,12 @@ function ThemedApp() {
 
 export default function RootLayout() {
   return (
-    <AppThemeProvider>
-      <AuthProvider>
-        <ThemedApp />
-      </AuthProvider>
-    </AppThemeProvider>
+    <LanguageProvider>
+      <AppThemeProvider>
+        <AuthProvider>
+          <ThemedApp />
+        </AuthProvider>
+      </AppThemeProvider>
+    </LanguageProvider>
   );
 }

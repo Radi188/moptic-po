@@ -11,7 +11,11 @@ export type InventoryProduct = {
   name: string;
   nameKhmer: string;
   category: string;
+  /** Backend category id selected from /api/v1/categories (for posting). */
+  categoryId?: string;
   brand: string;
+  /** Backend brand id selected from /api/v1/brands (for posting). */
+  brandId?: string;
   stockType: string;
   barcode: string;
   cost: number;
@@ -41,7 +45,7 @@ export const BRANDS = [
   "Local Brand",
 ];
 
-export const STOCK_TYPES = ["Stock", "Service"];
+export const STOCK_TYPES = ["Stock", "Not Stock"];
 
 export type StockLevel = "in" | "low" | "out";
 
@@ -307,6 +311,8 @@ export type ProductInput = {
   name: string;
   nameKhmer: string;
   category: string;
+  /** Backend category id selected from /api/v1/categories (for posting). */
+  categoryId?: string;
   brand: string;
   stockType: string;
   barcode: string;

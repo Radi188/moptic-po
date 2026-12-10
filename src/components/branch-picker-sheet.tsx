@@ -7,6 +7,7 @@ import { ThemedView } from '@/components/themed-view';
 import { type Branch } from '@/constants/branches';
 import { Spacing } from '@/constants/theme';
 import { useAuth } from '@/contexts/auth';
+import { useTranslation } from '@/contexts/i18n';
 import { useTheme } from '@/hooks/use-theme';
 
 
@@ -15,12 +16,23 @@ type Props = {
   selectedId?: string;
   onSelect: (branch: Branch) => void;
   onClose: () => void;
+  /** Show an "All branches" row at the top; fires `onSelectAll` when tapped. */
+  allowAll?: boolean;
+  onSelectAll?: () => void;
 };
 
-export function BranchPickerSheet({ visible, selectedId, onSelect, onClose }: Props) {
+export function BranchPickerSheet({
+  visible,
+  selectedId,
+  onSelect,
+  onClose,
+  allowAll,
+  onSelectAll,
+}: Props) {
   const theme = useTheme();
   const insets = useSafeAreaInsets();
   const { session } = useAuth();
+  const { t } = useTranslation();
   const branches = session?.branches ?? [];
 
   return (
@@ -30,9 +42,30 @@ export function BranchPickerSheet({ visible, selectedId, onSelect, onClose }: Pr
         <ThemedView style={[styles.sheet, { paddingBottom: insets.bottom + Spacing.four }]}>
           <ThemedView style={styles.handle} type="backgroundSelected" />
           <ThemedText type="subtitle" style={styles.title}>
-            Select branch
+            {t('branchPicker.title')}
           </ThemedText>
           <ScrollView bounces={false}>
+            {allowAll && (
+              <Pressable
+                onPress={onSelectAll}
+                style={({ pressed }) => pressed && styles.pressed}>
+                <ThemedView
+                  type={selectedId == null ? 'backgroundSelected' : 'backgroundElement'}
+                  style={styles.option}>
+                  <Ionicons
+                    name="albums-outline"
+                    size={22}
+                    color={selectedId == null ? theme.tint : theme.textSecondary}
+                  />
+                  <ThemedView style={styles.optionText}>
+                    <ThemedText type="smallBold">{t('filters.allBranches')}</ThemedText>
+                  </ThemedView>
+                  {selectedId == null && (
+                    <Ionicons name="checkmark-circle" size={22} color={theme.tint} />
+                  )}
+                </ThemedView>
+              </Pressable>
+            )}
             {branches.map((item) => (
               <BranchOption
                 key={item.id}
@@ -95,7 +128,8 @@ const styles = StyleSheet.create({
   },
   title: {
     fontSize: 22,
-    lineHeight: 28,
+    // Taller than the font so tall Khmer glyphs aren't clipped at the top.
+    lineHeight: 34,
   },
   option: {
     flexDirection: 'row',

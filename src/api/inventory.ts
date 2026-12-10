@@ -1,4 +1,4 @@
-import { api } from "@/api/client";
+import { api, ApiError } from "@/api/client";
 import { isApiConfigured } from "@/api/config";
 import {
   listProducts,
@@ -22,8 +22,11 @@ type RawItem = {
   name?: string;
   category?: string;
   category_name?: string;
-  brand?: string;
+  category_id?: number | string;
+  stock_type?: string;
+  brand?: string | { id?: number | string; name?: string } | null;
   brand_name?: string;
+  brand_id?: number | string | null;
   barcode?: string;
   purchase_cost?: string | number;
   cost?: string | number;
@@ -84,8 +87,20 @@ function mapItem(row: RawItem): InventoryProduct {
     name: row.item_name ?? row.name ?? row.item_code ?? row.code ?? "",
     nameKhmer: "",
     category: row.category ?? row.category_name ?? "",
-    brand: row.brand ?? row.brand_name ?? "",
-    stockType: "Stock",
+    categoryId: row.category_id != null ? String(row.category_id) : undefined,
+    // `brand` may be a plain name or an eager-loaded { id, name } relation.
+    brand:
+      (typeof row.brand === "object" ? row.brand?.name : row.brand) ??
+      row.brand_name ??
+      "",
+    brandId:
+      row.brand_id != null
+        ? String(row.brand_id)
+        : typeof row.brand === "object" && row.brand?.id != null
+          ? String(row.brand.id)
+          : undefined,
+    // Backend stock_type is a single letter: 'N' = Not Stock, else Stock.
+    stockType: row.stock_type === "N" ? "Not Stock" : "Stock",
     barcode: row.barcode ?? "",
     cost: num(row.purchase_cost ?? row.cost),
     price: num(
@@ -154,14 +169,12 @@ function mapPage(raw: RawPage): InventoryPage {
 export type InventoryQuery = {
   page: number;
   search?: string;
-  branchId?: string;
 };
 
 /** GET /items (or /items/search?q=) — paginated inventory. Falls back to mock. */
 export async function fetchInventory({
   page,
   search = "",
-  branchId,
 }: InventoryQuery): Promise<InventoryPage> {
   if (!isApiConfigured()) {
     const res = listProducts({ page, search, pageSize: 8 });
@@ -173,36 +186,86 @@ export async function fetchInventory({
     };
   }
   const term = search.trim();
-  const path = term ? "/items/search" : "/items";
-  // Stock on hand is per-branch, so scope the list to the active branch.
-  // Cap the page size: without it the backend may try to build the whole
-  // catalog (with per-branch stock joins) in one request and time out (504).
+  // Always use the inventory index endpoint ('/items'), which supports a
+  // `search` param and returns EVERY matching item (it left-joins stock; no
+  // status/stock_type filter). The separate '/items/search' route is the
+  // purchasing item-picker — it filters status=1 & stock_type='S' and returns a
+  // reduced shape, so it hides Not-Stock and newly created items.
+  // Cap the page size so the backend doesn't build the whole catalog at once.
   const params: Record<string, string | number> = { page, per_page: 20 };
-  if (term) params.q = term;
-  if (branchId) params.branch_id = branchId;
-  const { data } = await api.get<RawPage>(path, { params });
+  if (term) params.search = term;
+  const { data } = await api.get<RawPage>("/items", { params });
 
   const result = mapPage(data);
 
-  // The list ('/items') and search ('/items/search') endpoints wrap their data
-  // differently; this surfaces the raw shape so an empty list is easy to debug
-  // against the backend (which envelope, how many rows, top-level keys).
-  if (__DEV__) {
-    const top = Array.isArray(data)
-      ? "[array]"
-      : Object.keys(data ?? {}).join(", ");
-    console.log(
-      `[inventory] GET ${path}`,
-      JSON.stringify(params),
-      `→ keys: {${top}} · mapped ${result.items.length} item(s) · total=${result.total}`,
-    );
-    if (result.items.length === 0) {
-      console.log(
-        "[inventory] empty result, raw body:",
-        JSON.stringify(data)?.slice(0, 800),
-      );
+  return result;
+}
+
+const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+
+/**
+ * Number of rows requested per export page. Kept large so the full catalog
+ * comes back in one (or very few) requests instead of dozens of small pages —
+ * many small requests trip the backend rate limiter ("Too Many Attempts", 429).
+ */
+const EXPORT_PAGE_SIZE = 1000;
+
+/** Fetch one export page, retrying with backoff when the server throttles. */
+async function fetchExportPage(
+  page: number,
+  perPage: number,
+  term: string,
+): Promise<InventoryPage> {
+  const params: Record<string, string | number> = { page, per_page: perPage };
+  if (term) params.search = term;
+  for (let attempt = 0; ; attempt++) {
+    try {
+      const { data } = await api.get<RawPage>("/items", { params });
+      return mapPage(data);
+    } catch (e) {
+      // Back off and retry on rate-limit / temporary-unavailable responses.
+      const status = e instanceof ApiError ? e.status : 0;
+      if ((status === 429 || status === 503) && attempt < 3) {
+        await sleep(1200 * (attempt + 1));
+        continue;
+      }
+      throw e;
     }
   }
+}
 
-  return result;
+/**
+ * Fetch EVERY matching inventory row for the export flow. Uses a large page
+ * size so it usually completes in a single request; if the backend still
+ * paginates, it walks the remaining pages gently (paced + throttle-aware) so it
+ * never fires the burst of small requests that trips the rate limiter.
+ */
+export async function fetchAllInventory({
+  search = "",
+  pageSize = EXPORT_PAGE_SIZE,
+  onProgress,
+}: {
+  search?: string;
+  pageSize?: number;
+  onProgress?: (loaded: number, total: number) => void;
+} = {}): Promise<InventoryProduct[]> {
+  if (!isApiConfigured()) {
+    return listProducts({ page: 1, search, pageSize: 100000 }).items;
+  }
+  const term = search.trim();
+  const all: InventoryProduct[] = [];
+  const MAX_PAGES = 50;
+  let page = 1;
+  let lastPage = 1;
+  do {
+    const result = await fetchExportPage(page, pageSize, term);
+    all.push(...result.items);
+    lastPage = result.lastPage;
+    onProgress?.(all.length, result.total || all.length);
+    if (result.items.length === 0) break;
+    page += 1;
+    // Pace successive pages to stay under the rate limiter's window.
+    if (page <= lastPage) await sleep(300);
+  } while (page <= lastPage && page <= MAX_PAGES);
+  return all;
 }

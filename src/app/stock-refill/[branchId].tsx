@@ -14,20 +14,29 @@ import {
 } from 'react-native';
 import Ionicons from 'react-native-vector-icons/Ionicons';
 
-import { fetchBranchSales, type SoldItem } from '@/api/daily-sales';
+import {
+  fetchBranchItemNotes,
+  fetchBranchSales,
+  type ItemNote,
+  type SoldItem,
+} from '@/api/daily-sales';
+import { fetchItemPrices, type ApiItem } from '@/api/items';
 import { getWarehouses, type ApiOption } from '@/api/purchase-orders';
-import { fetchWarehouseStockMap } from '@/api/stock-on-hand';
+import { fetchWarehouseStock } from '@/api/stock-on-hand';
 import { createTransfer, type CreateTransferBody } from '@/api/transfers';
+import { ItemSearchSheet } from '@/components/item-search-sheet';
 import { OptionSheet } from '@/components/option-sheet';
 import { ScreenHeader } from '@/components/screen-header';
 import { ThemedText } from '@/components/themed-text';
 import { ThemedView } from '@/components/themed-view';
+import { branchCode } from '@/constants/branches';
 import { MaxContentWidth, Spacing } from '@/constants/theme';
 import { useAuth } from '@/contexts/auth';
 import { SkeletonList } from '@/components/skeleton';
+import { useTranslation } from '@/contexts/i18n';
 import { useResponsive } from '@/hooks/use-responsive';
 import { useTheme } from '@/hooks/use-theme';
-import { generateRefillReportPdf, toReportRow } from '@/lib/refill-report';
+import { generateRefillReportPdf, toReportRows } from '@/lib/refill-report';
 import { isTelegramConfigured, sendTelegramDocument } from '@/lib/telegram';
 
 const BRAND = '#232843';
@@ -78,11 +87,21 @@ export default function BranchRefillScreen() {
   const theme = useTheme();
   const { isTablet } = useResponsive();
   const { session } = useAuth();
+  const { t } = useTranslation();
 
   const [rows, setRows] = useState<SoldItem[]>([]);
+  // Catalog items the user adds on top of the sold items (e.g. brand-new stock).
+  // Kept separate so the sales fetch effect can't clobber them.
+  const [extraItems, setExtraItems] = useState<SoldItem[]>([]);
+  const [pickerOpen, setPickerOpen] = useState(false);
   const [qtys, setQtys] = useState<Record<string, string>>({});
   const [bmName, setBmName] = useState('');
+  const [deliveryPerson, setDeliveryPerson] = useState('');
   const [stock, setStock] = useState<Record<string, number>>({});
+  const [stockPrices, setStockPrices] = useState<Record<string, number>>({});
+  const [notes, setNotes] = useState<Record<string, ItemNote[]>>({});
+  const [notesStatus, setNotesStatus] = useState<'loading' | 'ready' | 'failed'>('loading');
+  const [notesAttempt, setNotesAttempt] = useState(0);
   const [loading, setLoading] = useState(true);
   const [stockLoading, setStockLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
@@ -92,6 +111,7 @@ export default function BranchRefillScreen() {
   // warehouse list (NOT the branch id). It defaults to a name match but stays
   // editable so the user can correct it before transferring.
   const [warehouseOptions, setWarehouseOptions] = useState<ApiOption[]>([]);
+  const [warehousesLoading, setWarehousesLoading] = useState(true);
   const [destination, setDestination] = useState<ApiOption | null>(null);
   const [destSheet, setDestSheet] = useState(false);
 
@@ -105,7 +125,10 @@ export default function BranchRefillScreen() {
           (prev) => prev ?? findBranchWarehouse(params.branchName, options, params.sourceId),
         );
       })
-      .catch(() => {});
+      .catch(() => {})
+      .finally(() => {
+        if (active) setWarehousesLoading(false);
+      });
     return () => {
       active = false;
     };
@@ -116,10 +139,17 @@ export default function BranchRefillScreen() {
     setLoading(true);
     fetchBranchSales({ date: params.date, branchId: params.branchId })
       .then((result) => {
-        if (active) setRows(result.items);
+        // Sort sold items A–Z by name for the on-screen list.
+        if (active) {
+          setRows(
+            [...result.items].sort((a, b) =>
+              a.itemName.localeCompare(b.itemName, undefined, { sensitivity: 'base' }),
+            ),
+          );
+        }
       })
       .catch((e) => {
-        if (active) setError(e instanceof Error ? e.message : 'Failed to load sales.');
+        if (active) setError(e instanceof Error ? e.message : t('refill.loadSalesError'));
       })
       .finally(() => {
         if (active) setLoading(false);
@@ -127,15 +157,37 @@ export default function BranchRefillScreen() {
     return () => {
       active = false;
     };
-  }, [params.date, params.branchId]);
+  }, [params.date, params.branchId, t]);
+
+  // Notes from the day's invoice lines. Optional extra detail, so a failure here
+  // leaves the refill flow working without them.
+  useEffect(() => {
+    let active = true;
+    setNotesStatus('loading');
+    fetchBranchItemNotes({ date: params.date, branchId: params.branchId })
+      .then((result) => {
+        if (!active) return;
+        setNotes(result);
+        setNotesStatus('ready');
+      })
+      .catch((e) => {
+        if (__DEV__) console.warn('[refill] item notes failed to load:', e);
+        if (active) setNotesStatus('failed');
+      });
+    return () => {
+      active = false;
+    };
+  }, [params.date, params.branchId, notesAttempt]);
 
   // On-hand quantities in the source warehouse (what's available to transfer out).
   useEffect(() => {
     let active = true;
     setStockLoading(true);
-    fetchWarehouseStockMap(params.sourceId)
-      .then((map) => {
-        if (active) setStock(map);
+    fetchWarehouseStock(params.sourceId)
+      .then(({ qty, prices }) => {
+        if (!active) return;
+        setStock(qty);
+        setStockPrices(prices);
       })
       .catch(() => {})
       .finally(() => {
@@ -148,9 +200,13 @@ export default function BranchRefillScreen() {
 
   const available = (itemId: string) => stock[itemId] ?? 0;
 
+  // Sold items first, then any items the user added manually (kept at the
+  // bottom of the on-screen list). The Telegram report sorts by item code instead.
+  const allRows = useMemo(() => [...rows, ...extraItems], [rows, extraItems]);
+
   const selectedCount = useMemo(
-    () => rows.filter((r) => (parseInt(qtys[r.itemId] ?? '', 10) || 0) > 0).length,
-    [rows, qtys],
+    () => allRows.filter((r) => (parseInt(qtys[r.itemId] ?? '', 10) || 0) > 0).length,
+    [allRows, qtys],
   );
 
   function setQty(itemId: string, value: string) {
@@ -158,34 +214,74 @@ export default function BranchRefillScreen() {
   }
 
   function fillFromSold() {
-    const next: Record<string, string> = {};
-    for (const r of rows) next[r.itemId] = String(r.qtySold);
-    setQtys(next);
+    // Set the sold items to their sold qty, preserving any qty typed for the
+    // manually added items.
+    setQtys((prev) => {
+      const next = { ...prev };
+      for (const r of rows) next[r.itemId] = String(r.qtySold);
+      return next;
+    });
+  }
+
+  /** Add a catalog item picked from the search sheet (ignores duplicates). */
+  function addItem(item: ApiItem) {
+    setExtraItems((prev) => {
+      if (prev.some((r) => r.itemId === item.id) || rows.some((r) => r.itemId === item.id)) {
+        return prev;
+      }
+      return [
+        ...prev,
+        {
+          itemId: item.id,
+          itemCode: item.code,
+          itemName: item.name,
+          image: item.image ?? '',
+          qtySold: 0,
+          revenue: 0,
+          cost: item.cost,
+          profit: 0,
+          invoiceCount: 0,
+        },
+      ];
+    });
+  }
+
+  function removeItem(itemId: string) {
+    setExtraItems((prev) => prev.filter((r) => r.itemId !== itemId));
+    setQtys((prev) => {
+      const next = { ...prev };
+      delete next[itemId];
+      return next;
+    });
   }
 
   async function handleTransfer() {
     if (submitting) return;
     if (!destination) {
-      setError('Select a destination warehouse first.');
+      setError(t('refill.selectDestFirst'));
       return;
     }
     if (params.sourceId === destination.id) {
-      setError('Source and destination warehouses are the same.');
+      setError(t('refill.sameWarehouse'));
       return;
     }
-    const items = rows
+    const items = allRows
       .map((r) => ({ row: r, qty: parseInt(qtys[r.itemId] ?? '', 10) || 0 }))
       .filter((x) => x.qty > 0);
     if (items.length === 0) {
-      setError('Enter a refill quantity for at least one item.');
+      setError(t('refill.enterQty'));
       return;
     }
     const over = items.filter(({ row, qty }) => qty > available(row.itemId));
     if (over.length > 0) {
       setError(
-        `Not enough stock in ${params.sourceName} for ${over.length} ${
-          over.length === 1 ? 'item' : 'items'
-        } (e.g. ${over[0].row.itemCode}: ${available(over[0].row.itemId)} available).`,
+        t('refill.notEnoughStock', {
+          source: params.sourceName,
+          count: over.length,
+          unit: over.length === 1 ? t('common.item') : t('common.items'),
+          code: over[0].row.itemCode,
+          available: available(over[0].row.itemId),
+        }),
       );
       return;
     }
@@ -214,14 +310,14 @@ export default function BranchRefillScreen() {
       // The report lists every sold item with the exact transfer-out entered
       // (0 included), so shortages show up in the Less column — unlike the
       // transfer body above, which can only carry qty > 0 rows.
-      const reportItems = rows.map((r) => ({
+      const reportItems = allRows.map((r) => ({
         row: r,
         qty: parseInt(qtys[r.itemId] ?? '', 10) || 0,
       }));
       await sendRefillReport(reportItems);
       router.back();
     } catch (e) {
-      setError(e instanceof Error ? e.message : 'Failed to create transfer.');
+      setError(e instanceof Error ? e.message : t('refill.createError'));
     } finally {
       setSubmitting(false);
     }
@@ -235,14 +331,33 @@ export default function BranchRefillScreen() {
   async function sendRefillReport(items: { row: SoldItem; qty: number }[]) {
     if (!isTelegramConfigured()) {
       Alert.alert(
-        'Telegram not configured',
-        'The Telegram bot token / chat ID are missing in this build, so the refill report was not sent.',
+        t('transferDetails.telegramNotConfigured'),
+        t('refill.telegramNotConfiguredBody'),
       );
       return;
     }
     try {
-      const reportRows = items.map(({ row, qty }) =>
-        toReportRow(row.itemName, row.qtySold, qty),
+      // Notes may still be loading, or have failed earlier: try once more so the
+      // report doesn't go out without them.
+      const reportNotes =
+        notesStatus === 'ready'
+          ? notes
+          : await fetchBranchItemNotes({ date: params.date, branchId: params.branchId }).catch(
+              () => notes,
+            );
+      // The stock list already carries inventory prices. Only items the source
+      // warehouse doesn't hold need a lookup, which keeps us under the rate limit.
+      const prices = await fetchItemPrices(
+        items.map(({ row }) => row.itemId).filter((id) => !stockPrices[id]),
+      );
+      const reportRows = items.flatMap(({ row, qty }) =>
+        toReportRows(
+          row.itemCode || row.itemName,
+          row.qtySold,
+          qty,
+          stockPrices[row.itemId] || prices.get(row.itemId),
+          reportNotes[row.itemId],
+        ),
       );
       const uri = await generateRefillReportPdf(reportRows, {
         branchName: params.branchName || `Branch ${params.branchId}`,
@@ -250,29 +365,54 @@ export default function BranchRefillScreen() {
         date: params.date,
         createdDate: ymd(new Date()),
         bmName: bmName.trim(),
+        deliveryPerson: deliveryPerson.trim(),
       });
       await sendTelegramDocument({
         uri,
-        filename: `refill-${params.branchName || params.branchId}-${params.date}.pdf`,
+        // Keep the filename ASCII-only (branch short code, not the Khmer branch
+        // name) — Khmer's combining vowel/diacritic marks get silently dropped
+        // when this travels through the multipart Content-Disposition filename
+        // header, so "សាខាបាក់ទូក" arrives as "សខបកទក" on the Telegram side. The
+        // full Khmer name still renders correctly in the caption text below.
+        filename: `refill-${branchCode(params.branchId)}-${params.date}.pdf`,
         caption:
           `Stock refill — ${params.branchName || params.branchId} (${params.date})` +
           (bmName.trim() ? `\nBM: ${bmName.trim()}` : ''),
       });
     } catch (e) {
       Alert.alert(
-        'Report not sent',
-        `The transfer was created, but the Telegram report could not be sent.\n\n${
-          e instanceof Error ? e.message : 'Unknown error.'
-        }`,
+        t('refill.reportNotSent'),
+        t('refill.reportNotSentBody', {
+          error: e instanceof Error ? e.message : t('common.unknownError'),
+        }),
       );
     }
   }
 
+  // One item row, reused by the phone (stacked) and tablet (grid) layouts.
+  const renderRow = (row: SoldItem, divider: boolean) => (
+    <ItemRow
+      key={row.itemId}
+      row={row}
+      value={qtys[row.itemId] ?? ''}
+      available={available(row.itemId)}
+      stockLoading={stockLoading}
+      notes={notes[row.itemId]}
+      onChange={(v) => setQty(row.itemId, v)}
+      onRemove={
+        extraItems.some((r) => r.itemId === row.itemId) ? () => removeItem(row.itemId) : undefined
+      }
+      divider={divider}
+      theme={theme}
+      isTablet={isTablet}
+    />
+  );
+
   return (
     <ThemedView style={styles.container}>
       <ScreenHeader
-        title={params.branchName || `Branch ${params.branchId}`}
-        subtitle="Refill from daily sales"
+        title={params.branchName || t('home.branchFallback', { id: params.branchId })}
+        subtitle={t('refill.subtitleFrom')}
         onBack={() => router.back()}
       />
 
@@ -283,7 +423,7 @@ export default function BranchRefillScreen() {
           <ThemedView type="backgroundElement" style={styles.routeCard}>
             <View style={styles.routeCol}>
               <ThemedText type="small" themeColor="textSecondary">
-                From
+                {t('filters.from')}
               </ThemedText>
               <ThemedText type="smallBold" numberOfLines={1}>
                 {params.sourceName}
@@ -295,14 +435,14 @@ export default function BranchRefillScreen() {
               onPress={() => setDestSheet(true)}
               hitSlop={Spacing.two}>
               <ThemedText type="small" themeColor="textSecondary">
-                To warehouse
+                {t('refill.toWarehouse')}
               </ThemedText>
               <View style={styles.destValueRow}>
                 <ThemedText
                   type="smallBold"
                   numberOfLines={1}
                   style={[styles.destValue, { color: destination ? theme.text : theme.textSecondary }]}>
-                  {destination?.name ?? 'Select warehouse'}
+                  {destination?.name ?? t('filters.selectWarehouse')}
                 </ThemedText>
                 <Ionicons name="chevron-down" size={16} color={theme.textSecondary} />
               </View>
@@ -314,7 +454,7 @@ export default function BranchRefillScreen() {
               type="small"
               themeColor="textSecondary"
               style={isTablet ? styles.labelTablet : undefined}>
-              BM name (controls the branch)
+              {t('refill.bmLabel')}
             </ThemedText>
             <ThemedView
               type="backgroundElement"
@@ -323,7 +463,29 @@ export default function BranchRefillScreen() {
               <TextInput
                 value={bmName}
                 onChangeText={setBmName}
-                placeholder="Enter BM name for the report"
+                placeholder={t('refill.bmPlaceholder')}
+                placeholderTextColor={theme.textSecondary}
+                autoCapitalize="words"
+                style={[styles.bmInput, isTablet && styles.bmInputTablet, { color: theme.text }]}
+              />
+            </ThemedView>
+          </View>
+
+          <View style={styles.fieldGroup}>
+            <ThemedText
+              type="small"
+              themeColor="textSecondary"
+              style={isTablet ? styles.labelTablet : undefined}>
+              {t('refill.deliveryLabel')}
+            </ThemedText>
+            <ThemedView
+              type="backgroundElement"
+              style={[styles.bmInputWrap, isTablet && styles.bmInputWrapTablet]}>
+              <Ionicons name="bicycle-outline" size={isTablet ? 22 : 18} color={theme.textSecondary} />
+              <TextInput
+                value={deliveryPerson}
+                onChangeText={setDeliveryPerson}
+                placeholder={t('refill.deliveryPlaceholder')}
                 placeholderTextColor={theme.textSecondary}
                 autoCapitalize="words"
                 style={[styles.bmInput, isTablet && styles.bmInputTablet, { color: theme.text }]}
@@ -335,39 +497,66 @@ export default function BranchRefillScreen() {
             <ThemedText
               type="smallBold"
               style={[styles.sectionTitle, isTablet && styles.sectionTitleTablet]}>
-              Sold items
+              {t('refill.itemsToTransfer')}
             </ThemedText>
             {rows.length > 0 && (
               <Pressable onPress={fillFromSold} hitSlop={Spacing.two}>
                 <ThemedText type="small" style={{ color: BRAND, fontWeight: '700' }}>
-                  Fill from sold
+                  {t('refill.fillFromSold')}
                 </ThemedText>
               </Pressable>
             )}
           </View>
 
+          {notesStatus !== 'ready' && rows.length > 0 ? (
+            <Pressable
+              disabled={notesStatus === 'loading'}
+              onPress={() => setNotesAttempt((n) => n + 1)}
+              style={styles.notesStatus}>
+              <Ionicons
+                name={notesStatus === 'failed' ? 'refresh' : 'document-text-outline'}
+                size={isTablet ? 16 : 12}
+                color={notesStatus === 'failed' ? '#e5484d' : theme.textSecondary}
+                style={styles.noteIcon}
+              />
+              <ThemedText
+                type="small"
+                style={[
+                  styles.noteText,
+                  { color: notesStatus === 'failed' ? '#e5484d' : theme.textSecondary },
+                ]}>
+                {t(notesStatus === 'failed' ? 'refill.notesFailed' : 'refill.notesLoading')}
+              </ThemedText>
+            </Pressable>
+          ) : null}
+
           {loading ? (
             <SkeletonList />
-          ) : rows.length === 0 ? (
+          ) : allRows.length === 0 ? (
             <ThemedText type="small" themeColor="textSecondary" style={styles.empty}>
-              {error ?? 'No items were sold by this branch on this day.'}
+              {error ?? t('refill.emptyItems')}
             </ThemedText>
           ) : (
+            // One item per row (single column on phone and tablet) so the full
+            // product name has the whole width to show.
             <ThemedView type="backgroundElement" style={styles.itemsCard}>
-              {rows.map((row, index) => (
-                <ItemRow
-                  key={row.itemId}
-                  row={row}
-                  value={qtys[row.itemId] ?? ''}
-                  available={available(row.itemId)}
-                  stockLoading={stockLoading}
-                  onChange={(v) => setQty(row.itemId, v)}
-                  divider={index > 0}
-                  theme={theme}
-                  isTablet={isTablet}
-                />
-              ))}
+              {allRows.map((row, index) => renderRow(row, index > 0))}
             </ThemedView>
+          )}
+
+          {!loading && (
+            <Pressable
+              onPress={() => setPickerOpen(true)}
+              style={({ pressed }) => [
+                styles.addItemButton,
+                { borderColor: theme.backgroundElement },
+                pressed && styles.pressed,
+              ]}>
+              <Ionicons name="add-circle" size={20} color={BRAND} />
+              <ThemedText type="smallBold" style={{ color: BRAND }}>
+                {t('refill.addItem')}
+              </ThemedText>
+            </Pressable>
           )}
 
           {error && rows.length > 0 ? (
@@ -390,7 +579,7 @@ export default function BranchRefillScreen() {
               <ActivityIndicator color="#ffffff" />
             ) : (
               <ThemedText style={[styles.submitText, isTablet && styles.submitTextTablet]}>
-                Create Transfer{selectedCount > 0 ? ` (${selectedCount})` : ''}
+                {t('refill.createTransfer')}{selectedCount > 0 ? ` (${selectedCount})` : ''}
               </ThemedText>
             )}
           </Pressable>
@@ -399,8 +588,9 @@ export default function BranchRefillScreen() {
 
       <OptionSheet
         visible={destSheet}
-        title="Destination warehouse"
+        title={t('refill.destWarehouse')}
         options={warehouseOptions.filter((o) => o.id !== params.sourceId).map((o) => o.name)}
+        loading={warehousesLoading}
         selected={destination?.name}
         onSelect={(value) => {
           setDestination(warehouseOptions.find((o) => o.name === value) ?? null);
@@ -408,6 +598,13 @@ export default function BranchRefillScreen() {
           setDestSheet(false);
         }}
         onClose={() => setDestSheet(false)}
+      />
+
+      <ItemSearchSheet
+        visible={pickerOpen}
+        selectedCodes={allRows.map((r) => r.itemCode)}
+        onAdd={addItem}
+        onClose={() => setPickerOpen(false)}
       />
     </ThemedView>
   );
@@ -418,7 +615,9 @@ function ItemRow({
   value,
   available,
   stockLoading,
+  notes,
   onChange,
+  onRemove,
   divider,
   theme,
   isTablet,
@@ -427,11 +626,14 @@ function ItemRow({
   value: string;
   available: number;
   stockLoading: boolean;
+  notes?: ItemNote[];
   onChange: (v: string) => void;
+  onRemove?: () => void;
   divider: boolean;
   theme: ReturnType<typeof useTheme>;
   isTablet: boolean;
 }) {
+  const { t } = useTranslation();
   const entered = parseInt(value, 10) || 0;
   const over = entered > available;
   const stockColor = available <= 0 ? '#e5484d' : theme.textSecondary;
@@ -451,10 +653,7 @@ function ItemRow({
         )}
       </ThemedView>
       <View style={styles.itemInfo}>
-        <ThemedText
-          type="smallBold"
-          numberOfLines={1}
-          style={isTablet ? styles.itemNameTablet : undefined}>
+        <ThemedText type="smallBold" style={isTablet ? styles.itemNameTablet : undefined}>
           {row.itemName}
         </ThemedText>
         <ThemedText
@@ -471,7 +670,7 @@ function ItemRow({
               type="small"
               themeColor="textSecondary"
               style={isTablet ? styles.metaTextTablet : undefined}>
-              Sold {row.qtySold}
+              {t('refill.sold', { n: row.qtySold })}
             </ThemedText>
           </View>
           <View style={styles.metaPill}>
@@ -479,10 +678,25 @@ function ItemRow({
             <ThemedText
               type="small"
               style={[{ color: stockColor }, isTablet && styles.metaTextTablet]}>
-              {stockLoading ? 'Checking…' : `In stock ${available}`}
+              {stockLoading ? t('refill.checking') : t('refill.inStock', { n: available })}
             </ThemedText>
           </View>
         </View>
+        {notes?.map(({ note }) => (
+          <View key={note} style={styles.noteRow}>
+            <Ionicons
+              name="document-text-outline"
+              size={isTablet ? 16 : 12}
+              color={theme.tint}
+              style={styles.noteIcon}
+            />
+            <ThemedText
+              type="small"
+              style={[styles.noteText, { color: theme.tint }, isTablet && styles.metaTextTablet]}>
+              {note}
+            </ThemedText>
+          </View>
+        ))}
       </View>
       <ThemedView
         type="background"
@@ -500,6 +714,11 @@ function ItemRow({
           style={[styles.qtyInput, isTablet && styles.qtyInputTablet, { color: over ? '#e5484d' : theme.text }]}
         />
       </ThemedView>
+      {onRemove ? (
+        <Pressable onPress={onRemove} hitSlop={Spacing.two} style={styles.removeBtn}>
+          <Ionicons name="close-circle" size={isTablet ? 24 : 20} color={theme.textSecondary} />
+        </Pressable>
+      ) : null}
     </View>
   );
 }
@@ -558,6 +777,19 @@ const styles = StyleSheet.create({
     alignItems: 'center',
     justifyContent: 'space-between',
   },
+  addItemButton: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: Spacing.two,
+    height: 48,
+    borderRadius: Spacing.three,
+    borderWidth: 1,
+    borderStyle: 'dashed',
+  },
+  removeBtn: {
+    paddingLeft: Spacing.one,
+  },
   sectionTitle: {
     fontSize: 16,
   },
@@ -598,6 +830,24 @@ const styles = StyleSheet.create({
     flexDirection: 'row',
     alignItems: 'center',
     gap: Spacing.half,
+  },
+  noteRow: {
+    flexDirection: 'row',
+    alignItems: 'flex-start',
+    gap: Spacing.half,
+    marginTop: Spacing.half,
+  },
+  notesStatus: {
+    flexDirection: 'row',
+    alignItems: 'flex-start',
+    gap: Spacing.half,
+    paddingVertical: Spacing.one,
+  },
+  noteIcon: {
+    marginTop: 2,
+  },
+  noteText: {
+    flex: 1,
   },
   qtyInputWrap: {
     width: 64,

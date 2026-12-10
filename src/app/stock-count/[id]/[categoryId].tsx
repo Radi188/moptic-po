@@ -1,5 +1,5 @@
 import { useLocalSearchParams, useRouter } from 'expo-router';
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   ActivityIndicator,
   Alert,
@@ -14,11 +14,12 @@ import {
 } from 'react-native';
 import Ionicons from 'react-native-vector-icons/Ionicons';
 
+import { fetchCategories } from '@/api/categories';
 import {
-  completeStockCount,
   fetchStockCount,
   fetchStockCountItems,
   submitStockCountItems,
+  variantLabel,
   type StockCountDetail,
   type StockCountItem,
   type SubmitCountLine,
@@ -28,49 +29,58 @@ import { OptionSheet } from '@/components/option-sheet';
 import { ScreenHeader } from '@/components/screen-header';
 import { ThemedText } from '@/components/themed-text';
 import { ThemedView } from '@/components/themed-view';
+import { ALL_CATEGORIES, ALL_ITEMS_PER_PAGE } from '@/constants/stock-count';
 import { MaxContentWidth, Spacing } from '@/constants/theme';
 import { formatMoney } from '@/data/inventory';
 import { SkeletonList } from '@/components/skeleton';
+import { useTranslation } from '@/contexts/i18n';
+import { useStockCountComplete } from '@/hooks/use-stock-count-complete';
 import { useTheme } from '@/hooks/use-theme';
 
 const BRAND = '#232843';
 const OVER = '#30A46C';
 const SHORT = '#e5484d';
 
-const OVERAGE_REASONS = [
-  'Found extra stock',
-  'Customer return not recorded',
-  'Supplier over-delivery',
-  'Previous miscount',
-  'Data entry error',
-  'Other',
-];
-const SHORTAGE_REASONS = [
-  'Damaged',
-  'Expired',
-  'Lost or missing',
-  'Theft',
-  'Sold not recorded',
-  'Previous miscount',
-  'Data entry error',
-  'Other',
-];
+const OVERAGE_REASON_KEYS = [
+  'reason.foundExtra',
+  'reason.customerReturn',
+  'reason.supplierOver',
+  'reason.previousMiscount',
+  'reason.dataEntryError',
+  'reason.other',
+] as const;
+const SHORTAGE_REASON_KEYS = [
+  'reason.damaged',
+  'reason.expired',
+  'reason.lostMissing',
+  'reason.theft',
+  'reason.soldNotRecorded',
+  'reason.previousMiscount',
+  'reason.dataEntryError',
+  'reason.other',
+] as const;
 
 type Edit = { counted: string; reason: string };
 
-export default function StockCountDetailScreen() {
-  const { id } = useLocalSearchParams<{ id: string }>();
+export default function StockCountCategoryScreen() {
+  const params = useLocalSearchParams<{ id: string; categoryId: string; name?: string }>();
+  const id = params.id;
+  // The route always carries a segment; `all` means "no category filter". The
+  // backend matches `id = X OR main_id = X`, so a sub id filters on its own.
+  const categoryId = params.categoryId === ALL_CATEGORIES ? '' : (params.categoryId ?? '');
   const router = useRouter();
   const theme = useTheme();
+  const { t } = useTranslation();
+  const overageReasons = OVERAGE_REASON_KEYS.map((k) => t(k));
+  const shortageReasons = SHORTAGE_REASON_KEYS.map((k) => t(k));
 
   const [header, setHeader] = useState<StockCountDetail | null>(null);
   const [items, setItems] = useState<StockCountItem[]>([]);
-  const [page, setPage] = useState(1);
-  const [lastPage, setLastPage] = useState(1);
   const [search, setSearch] = useState('');
   const [onlyDiscrepancy, setOnlyDiscrepancy] = useState(false);
+  // The overview passes the name through; resolve it only on a cold deep link.
+  const [resolvedName, setResolvedName] = useState(params.name ?? '');
   const [loading, setLoading] = useState(true);
-  const [loadingMore, setLoadingMore] = useState(false);
   const [refreshing, setRefreshing] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const requestId = useRef(0);
@@ -78,9 +88,17 @@ export default function StockCountDetailScreen() {
   const [edits, setEdits] = useState<Record<string, Edit>>({});
   const [reasonFor, setReasonFor] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
-  const [completing, setCompleting] = useState(false);
 
   const locked = header?.status === 'completed';
+  const categoryName = resolvedName;
+  // Every line of the selected category is finalized — nothing left to complete
+  // here. Only trustworthy on an unfiltered list, which is the whole category.
+  const categoryLocked =
+    !!categoryId &&
+    !search.trim() &&
+    !onlyDiscrepancy &&
+    items.length > 0 &&
+    items.every((it) => it.completed);
 
   const loadHeader = useCallback(() => {
     fetchStockCount(id)
@@ -89,37 +107,30 @@ export default function StockCountDetailScreen() {
   }, [id]);
 
   const load = useCallback(
-    async (q: string, only: boolean, nextPage: number, append: boolean) => {
+    async (q: string, only: boolean) => {
       const reqId = ++requestId.current;
-      if (append) setLoadingMore(true);
-      else {
-        setLoading(true);
-        setError(null);
-      }
+      setLoading(true);
+      setError(null);
       try {
         const result = await fetchStockCountItems({
           id,
-          page: nextPage,
+          categoryId,
           search: q,
           onlyDiscrepancy: only,
+          perPage: ALL_ITEMS_PER_PAGE,
         });
         if (reqId !== requestId.current) return;
-        setItems((prev) => (append ? [...prev, ...result.items] : result.items));
-        setPage(result.page);
-        setLastPage(result.lastPage);
+        setItems(result.items);
       } catch (e) {
-        if (reqId === requestId.current && !append) {
-          setError(e instanceof Error ? e.message : 'Failed to load items.');
+        if (reqId === requestId.current) {
+          setError(e instanceof Error ? e.message : t('count.loadItemsError'));
           setItems([]);
         }
       } finally {
-        if (reqId === requestId.current) {
-          setLoading(false);
-          setLoadingMore(false);
-        }
+        if (reqId === requestId.current) setLoading(false);
       }
     },
-    [id],
+    [id, categoryId, t],
   );
 
   useEffect(() => {
@@ -127,19 +138,28 @@ export default function StockCountDetailScreen() {
   }, [loadHeader]);
 
   useEffect(() => {
-    const t = setTimeout(() => load(search, onlyDiscrepancy, 1, false), search ? 350 : 0);
+    if (!categoryId || params.name) return;
+    fetchCategories()
+      .then((list) => {
+        // The id can be either level of the tree, so check the subs too.
+        for (const main of list) {
+          if (main.id === categoryId) return setResolvedName(main.name.trim());
+          const sub = main.subCategories.find((c) => c.id === categoryId);
+          if (sub) return setResolvedName(sub.name.trim() || main.name.trim());
+        }
+      })
+      .catch(() => {});
+  }, [categoryId, params.name]);
+
+  useEffect(() => {
+    const t = setTimeout(() => load(search, onlyDiscrepancy), search ? 350 : 0);
     return () => clearTimeout(t);
   }, [search, onlyDiscrepancy, load]);
-
-  function loadMore() {
-    if (loading || loadingMore || page >= lastPage) return;
-    load(search, onlyDiscrepancy, page + 1, true);
-  }
 
   const onRefresh = useCallback(() => {
     setRefreshing(true);
     loadHeader();
-    load(search, onlyDiscrepancy, 1, false).finally(() => setRefreshing(false));
+    load(search, onlyDiscrepancy).finally(() => setRefreshing(false));
   }, [loadHeader, load, search, onlyDiscrepancy]);
 
   // Display helpers that prefer local edits, falling back to persisted values.
@@ -168,7 +188,7 @@ export default function StockCountDetailScreen() {
     const lines: { it: StockCountItem; counted: number; reason: string; diff: number }[] = [];
     for (const [detailId, edit] of Object.entries(edits)) {
       const it = byId.get(detailId);
-      if (!it || edit.counted === '') continue;
+      if (!it || it.completed || edit.counted === '') continue;
       const counted = parseInt(edit.counted, 10) || 0;
       lines.push({ it, counted, reason: edit.reason, diff: counted - it.systemQty });
     }
@@ -192,40 +212,60 @@ export default function StockCountDetailScreen() {
       await submitStockCountItems(id, payload);
       setEdits({});
       loadHeader();
-      await load(search, onlyDiscrepancy, 1, false);
+      await load(search, onlyDiscrepancy);
     } catch (e) {
-      setError(e instanceof Error ? e.message : 'Failed to save counts.');
+      setError(e instanceof Error ? e.message : t('count.saveError'));
     } finally {
       setSaving(false);
     }
   }
 
-  function confirmComplete() {
+  const refreshAfterComplete = useCallback(() => {
+    setEdits({});
+    loadHeader();
+    load(search, onlyDiscrepancy);
+  }, [loadHeader, load, search, onlyDiscrepancy]);
+
+  const { completing, confirmComplete } = useStockCountComplete({
+    id,
+    categoryId,
+    categoryName,
+    onDone: refreshAfterComplete,
+  });
+
+  function onCompletePress() {
     if (pending.length > 0) {
-      Alert.alert('Unsaved counts', 'Save your counts before completing the count.');
+      Alert.alert(t('count.unsavedTitle'), t('count.unsavedBody'));
       return;
     }
-    Alert.alert(
-      'Complete count?',
-      'This finalizes the count and locks further edits. Stock will be adjusted to the counted quantities.',
-      [
-        { text: 'Cancel', style: 'cancel' },
-        { text: 'Complete', style: 'destructive', onPress: runComplete },
-      ],
-    );
+    confirmComplete();
   }
 
-  async function runComplete() {
-    setCompleting(true);
-    try {
-      await completeStockCount(id);
-      loadHeader();
-    } catch (e) {
-      Alert.alert('Failed', e instanceof Error ? e.message : 'Could not complete the count.');
-    } finally {
-      setCompleting(false);
+  /**
+   * Variants are ordinary items, so each is its own count line. Sort them in
+   * under their parent instead of leaving them scattered by item code.
+   */
+  const ordered = useMemo(() => {
+    const byItemId = new Map(items.map((it) => [it.itemId, it]));
+    const children = new Map<string, StockCountItem[]>();
+    for (const it of items) {
+      const parentId = it.variantOf?.parentItemId;
+      if (!parentId || !byItemId.has(parentId)) continue;
+      const list = children.get(parentId);
+      if (list) list.push(it);
+      else children.set(parentId, [it]);
     }
-  }
+    const out: { item: StockCountItem; isChild: boolean }[] = [];
+    for (const it of items) {
+      // A variant whose parent is also on this list is emitted with the parent.
+      if (it.variantOf && byItemId.has(it.variantOf.parentItemId)) continue;
+      out.push({ item: it, isChild: false });
+      for (const child of children.get(it.itemId) ?? []) {
+        out.push({ item: child, isChild: true });
+      }
+    }
+    return out;
+  }, [items]);
 
   const reasonItem = reasonFor ? items.find((it) => it.detailId === reasonFor) : null;
   const reasonDiff = reasonItem
@@ -235,8 +275,12 @@ export default function StockCountDetailScreen() {
   return (
     <ThemedView style={styles.container}>
       <ScreenHeader
-        title={header?.reference || 'Stock Count'}
-        subtitle={locked ? 'Completed · view only' : 'Count & reconcile'}
+        title={categoryName || t('count.allItems')}
+        subtitle={
+          locked || categoryLocked
+            ? t('count.subtitleLocked')
+            : header?.reference || t('count.subtitleActive')
+        }
         onBack={() => router.back()}
       />
 
@@ -245,13 +289,11 @@ export default function StockCountDetailScreen() {
         behavior={Platform.OS === 'ios' ? 'padding' : undefined}
         keyboardVerticalOffset={80}>
         <FlatList
-          data={items}
-          keyExtractor={(it, index) => `${it.detailId}-${index}`}
+          data={ordered}
+          keyExtractor={(row, index) => `${row.item.detailId}-${index}`}
           contentContainerStyle={styles.list}
           keyboardShouldPersistTaps="handled"
           showsVerticalScrollIndicator={false}
-          onEndReachedThreshold={0.4}
-          onEndReached={loadMore}
           refreshControl={
             <RefreshControl
               refreshing={refreshing}
@@ -269,7 +311,7 @@ export default function StockCountDetailScreen() {
                   <TextInput
                     value={search}
                     onChangeText={setSearch}
-                    placeholder="Search item"
+                    placeholder={t('filters.searchItem')}
                     placeholderTextColor={theme.textSecondary}
                     autoCapitalize="none"
                     autoCorrect={false}
@@ -293,20 +335,21 @@ export default function StockCountDetailScreen() {
                   <ThemedText
                     type="small"
                     style={onlyDiscrepancy ? styles.toggleActive : { color: theme.textSecondary }}>
-                    Diff
+                    {t('count.diff')}
                   </ThemedText>
                 </Pressable>
               </View>
             </View>
           }
-          renderItem={({ item }) => (
+          renderItem={({ item: row }) => (
             <CountItemRow
-              item={item}
-              counted={countedOf(item)}
-              reason={reasonOf(item)}
-              locked={locked}
-              onCounted={(v) => setCounted(item, v)}
-              onOpenReason={() => setReasonFor(item.detailId)}
+              item={row.item}
+              isVariant={row.isChild}
+              counted={countedOf(row.item)}
+              reason={reasonOf(row.item)}
+              locked={locked || row.item.completed}
+              onCounted={(v) => setCounted(row.item, v)}
+              onOpenReason={() => setReasonFor(row.item.detailId)}
               theme={theme}
             />
           )}
@@ -315,18 +358,20 @@ export default function StockCountDetailScreen() {
               <SkeletonList />
             ) : (
               <ThemedText type="small" themeColor="textSecondary" style={styles.empty}>
-                {error ?? 'No items.'}
+                {error ?? t('count.noItems')}
               </ThemedText>
             )
           }
-          ListFooterComponent={
-            loadingMore ? (
-              <View style={styles.footer}>
-                <ActivityIndicator color={theme.textSecondary} />
-              </View>
-            ) : null
-          }
         />
+
+        {!locked && missingReasons > 0 && (
+          <View style={[styles.hint, { backgroundColor: `${SHORT}18` }]}>
+            <Ionicons name="alert-circle-outline" size={16} color={SHORT} />
+            <ThemedText type="small" style={styles.hintText}>
+              {t('count.needReasonHint', { n: missingReasons })}
+            </ThemedText>
+          </View>
+        )}
 
         {!locked && (
           <View style={[styles.bar, { borderTopColor: theme.backgroundElement }]}>
@@ -342,20 +387,34 @@ export default function StockCountDetailScreen() {
                 <ActivityIndicator color={theme.tint} />
               ) : (
                 <ThemedText style={[styles.saveText, { color: theme.tint }]}>
-                  {pending.length > 0 ? `Save (${pending.length})` : 'Save'}
+                  {pending.length > 0 ? t('count.saveWithCount', { count: pending.length }) : t('common.save')}
                 </ThemedText>
               )}
             </Pressable>
-            <Pressable
-              onPress={confirmComplete}
-              disabled={completing}
-              style={({ pressed }) => [styles.completeBtn, (pressed || completing) && styles.pressed]}>
-              {completing ? (
-                <ActivityIndicator color="#ffffff" />
-              ) : (
-                <ThemedText style={styles.completeText}>Complete</ThemedText>
-              )}
-            </Pressable>
+            {categoryLocked ? (
+              <View style={styles.doneNote}>
+                <Ionicons name="lock-closed" size={16} color={OVER} />
+                <ThemedText type="small" numberOfLines={1} style={{ color: OVER }}>
+                  {t('count.categoryCompleted')}
+                </ThemedText>
+              </View>
+            ) : (
+              <Pressable
+                onPress={onCompletePress}
+                disabled={completing}
+                style={({ pressed }) => [
+                  styles.completeBtn,
+                  (pressed || completing) && styles.pressed,
+                ]}>
+                {completing ? (
+                  <ActivityIndicator color="#ffffff" />
+                ) : (
+                  <ThemedText numberOfLines={1} style={styles.completeText}>
+                    {t('count.complete')}
+                  </ThemedText>
+                )}
+              </Pressable>
+            )}
           </View>
         )}
       </KeyboardAvoidingView>
@@ -364,8 +423,8 @@ export default function StockCountDetailScreen() {
 
       <OptionSheet
         visible={reasonFor !== null}
-        title={reasonDiff > 0 ? 'Overage reason' : 'Shortage reason'}
-        options={reasonDiff > 0 ? OVERAGE_REASONS : SHORTAGE_REASONS}
+        title={reasonDiff > 0 ? t('count.overageReason') : t('count.shortageReason')}
+        options={reasonDiff > 0 ? overageReasons : shortageReasons}
         selected={reasonItem ? reasonOf(reasonItem) || undefined : undefined}
         onSelect={(value) => {
           if (reasonFor) setReason(reasonFor, value);
@@ -384,13 +443,14 @@ function TotalsCard({
   header: StockCountDetail;
   theme: ReturnType<typeof useTheme>;
 }) {
-  const t = header.totals;
+  const { t } = useTranslation();
+  const totals = header.totals;
   return (
     <ThemedView type="backgroundElement" style={styles.totals}>
-      <Stat label="Items" value={t.totalItems} theme={theme} />
-      <Stat label="Counted" value={t.countedItems} theme={theme} />
-      <Stat label="Shortage" value={formatMoney(t.shortageValue)} color={SHORT} theme={theme} />
-      <Stat label="Overage" value={formatMoney(t.overageValue)} color={OVER} theme={theme} />
+      <Stat label={t('field.items')} value={totals.totalItems} theme={theme} />
+      <Stat label={t('count.counted')} value={totals.countedItems} theme={theme} />
+      <Stat label={t('count.shortage')} value={formatMoney(totals.shortageValue)} color={SHORT} theme={theme} />
+      <Stat label={t('count.overage')} value={formatMoney(totals.overageValue)} color={OVER} theme={theme} />
     </ThemedView>
   );
 }
@@ -420,6 +480,7 @@ function Stat({
 
 function CountItemRow({
   item,
+  isVariant,
   counted,
   reason,
   locked,
@@ -428,6 +489,8 @@ function CountItemRow({
   theme,
 }: {
   item: StockCountItem;
+  /** Indented under the parent product it varies from. */
+  isVariant: boolean;
   counted: string;
   reason: string;
   locked: boolean;
@@ -435,27 +498,46 @@ function CountItemRow({
   onOpenReason: () => void;
   theme: ReturnType<typeof useTheme>;
 }) {
+  const { t } = useTranslation();
   const hasCount = counted !== '';
   const diff = hasCount ? (parseInt(counted, 10) || 0) - item.systemQty : 0;
   const diffColor = diff > 0 ? OVER : diff < 0 ? SHORT : theme.textSecondary;
+  const variant = item.variantOf ? variantLabel(item.variantOf) : '';
 
   return (
-    <ThemedView type="backgroundElement" style={styles.card}>
+    <ThemedView type="backgroundElement" style={[styles.card, isVariant && styles.variantCard]}>
       <View style={styles.cardTop}>
         <View style={styles.cardInfo}>
-          <ThemedText type="smallBold" numberOfLines={1}>
-            {item.itemName}
-          </ThemedText>
+          <View style={styles.nameRow}>
+            {isVariant && (
+              <Ionicons name="return-down-forward" size={14} color={theme.textSecondary} />
+            )}
+            <ThemedText type="smallBold" numberOfLines={1} style={styles.name}>
+              {item.itemName}
+            </ThemedText>
+          </View>
+          {!!variant && (
+            <View style={[styles.variantBadge, { backgroundColor: theme.background }]}>
+              <ThemedText type="small" themeColor="textSecondary" numberOfLines={1}>
+                {variant}
+              </ThemedText>
+            </View>
+          )}
+          {item.variants.length > 0 && (
+            <ThemedText type="small" themeColor="textSecondary">
+              {t('count.variantCount', { n: item.variants.length })}
+            </ThemedText>
+          )}
           <ThemedText type="small" themeColor="textSecondary" numberOfLines={1}>
             {item.itemCode}
           </ThemedText>
           <ThemedText type="small" themeColor="textSecondary">
-            System: {item.systemQty}
+            {t('count.system')}: {item.systemQty}
           </ThemedText>
         </View>
         <View style={styles.actualWrap}>
           <ThemedText type="small" themeColor="textSecondary">
-            Counted
+            {t('count.counted')}
           </ThemedText>
           <ThemedView type="background" style={styles.actualInputWrap}>
             <TextInput
@@ -476,7 +558,7 @@ function CountItemRow({
           <View style={[styles.diffBadge, { backgroundColor: `${diffColor}22` }]}>
             <Ionicons name={diff > 0 ? 'arrow-up' : 'arrow-down'} size={13} color={diffColor} />
             <ThemedText type="small" style={{ color: diffColor, fontWeight: '700' }}>
-              {diff > 0 ? `Over ${diff}` : `Short ${Math.abs(diff)}`}
+              {diff > 0 ? t('count.over', { n: diff }) : t('count.short', { n: Math.abs(diff) })}
             </ThemedText>
           </View>
           <Pressable
@@ -488,7 +570,7 @@ function CountItemRow({
               <ThemedText
                 numberOfLines={1}
                 style={[styles.reasonValue, { color: reason ? theme.text : theme.textSecondary }]}>
-                {reason || (diff > 0 ? 'Select overage reason' : 'Select shortage reason')}
+                {reason || (diff > 0 ? t('count.selectOverageReason') : t('count.selectShortageReason'))}
               </ThemedText>
               {!locked && <Ionicons name="chevron-down" size={16} color={theme.textSecondary} />}
             </ThemedView>
@@ -561,6 +643,19 @@ const styles = StyleSheet.create({
     color: '#ffffff',
     fontWeight: '700',
   },
+  hint: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: Spacing.two,
+    marginHorizontal: Spacing.four,
+    marginBottom: Spacing.two,
+    padding: Spacing.three,
+    borderRadius: Spacing.three,
+  },
+  hintText: {
+    flex: 1,
+    color: SHORT,
+  },
   empty: {
     textAlign: 'center',
     paddingVertical: Spacing.six,
@@ -578,6 +673,23 @@ const styles = StyleSheet.create({
     padding: Spacing.three,
     borderRadius: Spacing.four,
     gap: Spacing.three,
+  },
+  variantCard: {
+    marginLeft: Spacing.four,
+  },
+  nameRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: Spacing.one,
+  },
+  name: {
+    flex: 1,
+  },
+  variantBadge: {
+    alignSelf: 'flex-start',
+    paddingHorizontal: Spacing.two,
+    paddingVertical: Spacing.half,
+    borderRadius: Spacing.two,
   },
   cardTop: {
     flexDirection: 'row',
@@ -648,11 +760,29 @@ const styles = StyleSheet.create({
     fontSize: 16,
     fontWeight: '600',
   },
+  reopenBtn: {
+    flex: 1,
+    flexDirection: 'row',
+    gap: Spacing.two,
+    height: 50,
+    borderRadius: Spacing.three,
+    borderWidth: 1,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
   completeBtn: {
     flex: 1,
     height: 50,
     borderRadius: Spacing.three,
     backgroundColor: BRAND,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  doneNote: {
+    flex: 1,
+    flexDirection: 'row',
+    gap: Spacing.two,
+    height: 50,
     alignItems: 'center',
     justifyContent: 'center',
   },

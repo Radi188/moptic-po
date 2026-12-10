@@ -1,13 +1,16 @@
 {
   "expo": {
-    "name": "M Optic-PO",
+    "name": "M-Optic Stock",
     "slug": "moptic",
     "version": "1.0.2",
     "runtimeVersion": {
       "policy": "appVersion"
     },
     "updates": {
-      "url": "https://u.expo.dev/4c4ede3a-dcdd-4872-bfdc-3f7095b81857"
+      "url": "https://u.expo.dev/4c4ede3a-dcdd-4872-bfdc-3f7095b81857",
+      "requestHeaders": {
+        "expo-channel-name": "production"
+      }
     },
     "orientation": "portrait",
     "icon": "./assets/images/logo-staff.png",
@@ -15,7 +18,7 @@
     "userInterfaceStyle": "automatic",
     "ios": {
       "bundleIdentifier": "com.moptic.staff",
-      "buildNumber": "5",
+      "buildNumber": "7",
       "supportsTablet": true,
       "infoPlist": {
         "ITSAppUsesNonExemptEncryption": false
@@ -45,9 +48,31 @@
           "backgroundColor": "#A8867B"
         }
       ],
-      "expo-secure-store",
+      [
+        "expo-secure-store",
+        {
+          "faceIDPermission": false
+        }
+      ],
+      [
+        "expo-image-picker",
+        {
+          "photosPermission": "M-Optic Stock uses your photo library so you can choose product photos (thumbnail and gallery images) when creating or editing an inventory item.",
+          "cameraPermission": false,
+          "microphonePermission": false
+        }
+      ],
       "@react-native-community/datetimepicker",
-      "expo-image"
+      "expo-image",
+      [
+        "expo-notifications",
+        {
+          "color": "#A8867B",
+          "defaultChannel": "default"
+        }
+      ],
+      "expo-sharing",
+      "expo-web-browser"
     ],
     "experiments": {
       "typedRoutes": true,
